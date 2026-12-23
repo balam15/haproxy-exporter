@@ -126,6 +126,17 @@ Related flags:
 
 * `--haproxy.tcp-check-timeout` (default `3s`): per-target probe timeout.
 * `--haproxy.tcp-check-concurrency` (default `20`): max concurrent probes.
+* `--haproxy.tcp-check-expand-port-ranges` (default `true`): probe every port of
+  a bind port range (e.g. `bind 172.17.26.12:2414-2515`) instead of only the
+  first port.
+* `--haproxy.tcp-check-max-ports-per-range` (default `128`): safety cap on how
+  many ports are probed per range when expansion is enabled; wider ranges are
+  truncated and a warning is logged.
+
+When range expansion is enabled, a wide range or many ranged frontends produce
+one series and one probe per port, so raise `--haproxy.tcp-check-concurrency`
+and/or lower `--haproxy.tcp-check-timeout` to keep scrapes fast when some ports
+are unreachable.
 
 Exported metrics:
 
@@ -139,7 +150,8 @@ Exported metrics:
 | `haproxy_connectivity_config_parse_failures` | — | Number of config lines that looked like a target but could not be parsed. |
 
 A wildcard or portless bind (`*:80`, `:80`) is probed against `127.0.0.1`.
-Unix-socket binds/servers are skipped.
+Unix-socket binds/servers are skipped. A `server` whose address carries no port
+(e.g. `server s 10.0.0.1 check port 2414`) is probed on its `check port`.
 
 ### Docker
 

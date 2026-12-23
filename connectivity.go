@@ -53,12 +53,20 @@ type cfgServer struct {
 	source  string // per-server source override, "" if none
 }
 
+// bindAddr is a single bind address with a (possibly single-port) port range.
+// For a single port, lo == hi.
+type bindAddr struct {
+	host string
+	lo   int
+	hi   int
+}
+
 // cfgProxy is a frontend, backend or listen section.
 type cfgProxy struct {
 	kind    string // "frontend", "backend" or "listen"
 	name    string
-	binds   []string // bind addresses (host:port), frontend/listen only
-	source  string   // section-level source address, "" if none
+	binds   []bindAddr // bind addresses, frontend/listen only
+	source  string     // section-level source address, "" if none
 	servers []cfgServer
 }
 
@@ -115,43 +123,54 @@ func stripAddrPrefix(a string) (string, bool) {
 	return a, true
 }
 
-// firstPort validates a port spec and returns a single numeric port. A port
-// range (e.g. "2414-2515", as HAProxy allows on a bind line) is represented by
-// its first port, so a ranged listener yields one probe rather than hundreds.
-func firstPort(p string) (string, bool) {
+// parsePortSpec parses a single port ("443") or a port range ("2414-2515", as
+// HAProxy allows on a bind line) into inclusive lo/hi bounds.
+func parsePortSpec(p string) (lo, hi int, ok bool) {
 	if i := strings.IndexByte(p, '-'); i >= 0 {
-		p = p[:i]
+		l, err1 := strconv.Atoi(p[:i])
+		h, err2 := strconv.Atoi(p[i+1:])
+		if err1 != nil || err2 != nil || l < 1 || h > 65535 || l > h {
+			return 0, 0, false
+		}
+		return l, h, true
 	}
-	if p == "" {
-		return "", false
+	n, err := strconv.Atoi(p)
+	if err != nil || n < 1 || n > 65535 {
+		return 0, 0, false
 	}
-	if _, err := strconv.Atoi(p); err != nil {
-		return "", false
-	}
-	return p, true
+	return n, n, true
 }
 
-// normalizeBindAddr turns a single bind address spec into a dialable host:port.
-// A missing or wildcard host ("", "*", "::") falls back to 127.0.0.1, so the
-// check verifies local reachability of the listener. A port range is probed on
-// its first port.
-func normalizeBindAddr(a string) (string, bool) {
-	a, ok := stripAddrPrefix(a)
+// firstPort validates a port spec and returns its first (lowest) port. Used for
+// `server` targets, which are always a single endpoint.
+func firstPort(p string) (string, bool) {
+	lo, _, ok := parsePortSpec(p)
 	if !ok {
 		return "", false
+	}
+	return strconv.Itoa(lo), true
+}
+
+// normalizeBindAddr turns a single bind address spec into a bindAddr. A missing
+// or wildcard host ("", "*", "::") falls back to 127.0.0.1, so the check
+// verifies local reachability of the listener.
+func normalizeBindAddr(a string) (bindAddr, bool) {
+	a, ok := stripAddrPrefix(a)
+	if !ok {
+		return bindAddr{}, false
 	}
 	host, port, err := net.SplitHostPort(a)
 	if err != nil {
-		return "", false
+		return bindAddr{}, false
 	}
-	port, ok = firstPort(port)
+	lo, hi, ok := parsePortSpec(port)
 	if !ok {
-		return "", false
+		return bindAddr{}, false
 	}
 	if host == "" || host == "*" || host == "::" {
 		host = "127.0.0.1"
 	}
-	return net.JoinHostPort(host, port), true
+	return bindAddr{host: host, lo: lo, hi: hi}, true
 }
 
 // normalizeServerAddr turns a `server` address plus the rest of its line into a
@@ -244,8 +263,8 @@ func parseHAProxyConfig(r io.Reader) (*haproxyConfig, int, error) {
 					if a == "" {
 						continue
 					}
-					if addr, ok := normalizeBindAddr(a); ok {
-						cur.binds = append(cur.binds, addr)
+					if b, ok := normalizeBindAddr(a); ok {
+						cur.binds = append(cur.binds, b)
 					} else {
 						parseFailures++
 					}
@@ -338,25 +357,34 @@ type checkFunc func(source, dest string, timeout time.Duration) (bool, float64, 
 // connectivity checks for its frontend binds and backend servers. It
 // implements prometheus.Collector.
 type ConnectivityCollector struct {
-	configFile  string
-	timeout     time.Duration
-	concurrency int
-	logger      log.Logger
-	check       checkFunc
+	configFile       string
+	timeout          time.Duration
+	concurrency      int
+	expandRanges     bool
+	maxPortsPerRange int
+	logger           log.Logger
+	check            checkFunc
 }
 
 // NewConnectivityCollector returns a collector that reads configFile on each
-// scrape. concurrency is clamped to at least 1.
-func NewConnectivityCollector(configFile string, timeout time.Duration, concurrency int, logger log.Logger) *ConnectivityCollector {
+// scrape. concurrency and maxPortsPerRange are clamped to at least 1. When
+// expandRanges is true, every port of a bind port range is probed (up to
+// maxPortsPerRange); otherwise only the first port of a range is probed.
+func NewConnectivityCollector(configFile string, timeout time.Duration, concurrency int, expandRanges bool, maxPortsPerRange int, logger log.Logger) *ConnectivityCollector {
 	if concurrency < 1 {
 		concurrency = 1
 	}
+	if maxPortsPerRange < 1 {
+		maxPortsPerRange = 1
+	}
 	return &ConnectivityCollector{
-		configFile:  configFile,
-		timeout:     timeout,
-		concurrency: concurrency,
-		logger:      logger,
-		check:       tcpConnectCheck,
+		configFile:       configFile,
+		timeout:          timeout,
+		concurrency:      concurrency,
+		expandRanges:     expandRanges,
+		maxPortsPerRange: maxPortsPerRange,
+		logger:           logger,
+		check:            tcpConnectCheck,
 	}
 }
 
@@ -392,7 +420,18 @@ func (c *ConnectivityCollector) targets(cfg *haproxyConfig) []checkTarget {
 	for _, p := range cfg.proxies {
 		if p.kind == "frontend" || p.kind == "listen" {
 			for _, b := range p.binds {
-				add(checkTarget{kind: "frontend", name: p.name, address: b})
+				end := b.lo
+				if b.hi > b.lo && c.expandRanges {
+					end = b.hi
+					if end-b.lo+1 > c.maxPortsPerRange {
+						end = b.lo + c.maxPortsPerRange - 1
+						level.Warn(c.logger).Log("msg", "Bind port range exceeds max-ports-per-range; truncating probes",
+							"proxy", p.name, "host", b.host, "range", fmt.Sprintf("%d-%d", b.lo, b.hi), "max", c.maxPortsPerRange)
+					}
+				}
+				for port := b.lo; port <= end; port++ {
+					add(checkTarget{kind: "frontend", name: p.name, address: net.JoinHostPort(b.host, strconv.Itoa(port))})
+				}
 			}
 		}
 		if p.kind == "backend" || p.kind == "listen" {

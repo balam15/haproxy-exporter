@@ -587,6 +587,8 @@ func main() {
 		haProxyConfigFile          = kingpin.Flag("haproxy.config-file", "Path to the haproxy.cfg file. When set, the exporter also runs safe TCP connect checks (the 'telnet -b' equivalent) against frontend bind addresses and backend servers found in the config, binding to the configured 'source' address where present.").Default("").String()
 		tcpCheckTimeout            = kingpin.Flag("haproxy.tcp-check-timeout", "Per-target timeout for the TCP connectivity checks enabled by --haproxy.config-file.").Default("3s").Duration()
 		tcpCheckConcurrency        = kingpin.Flag("haproxy.tcp-check-concurrency", "Maximum number of concurrent TCP connectivity checks.").Default("20").Int()
+		tcpCheckExpandRanges       = kingpin.Flag("haproxy.tcp-check-expand-port-ranges", "Probe every port of a bind port range (e.g. 2414-2515) instead of only the first port.").Default("true").Bool()
+		tcpCheckMaxPortsPerRange   = kingpin.Flag("haproxy.tcp-check-max-ports-per-range", "Maximum number of ports probed per bind range when expansion is enabled.").Default("128").Int()
 	)
 
 	promlogConfig := &promlog.Config{}
@@ -614,7 +616,7 @@ func main() {
 	prometheus.MustRegister(version.NewCollector("haproxy_exporter"))
 
 	if *haProxyConfigFile != "" {
-		connectivityCollector := NewConnectivityCollector(*haProxyConfigFile, *tcpCheckTimeout, *tcpCheckConcurrency, logger)
+		connectivityCollector := NewConnectivityCollector(*haProxyConfigFile, *tcpCheckTimeout, *tcpCheckConcurrency, *tcpCheckExpandRanges, *tcpCheckMaxPortsPerRange, logger)
 		prometheus.MustRegister(connectivityCollector)
 		level.Info(logger).Log("msg", "Enabled HAProxy config connectivity checks", "config_file", *haProxyConfigFile)
 	}

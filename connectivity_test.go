@@ -15,6 +15,7 @@ package main
 
 import (
 	"os"
+	"reflect"
 	"sort"
 	"strings"
 	"testing"
@@ -50,8 +51,8 @@ func TestParseHAProxyConfig(t *testing.T) {
 	if fe.kind != "frontend" || fe.name != "fe_web" {
 		t.Errorf("unexpected frontend: %+v", fe)
 	}
-	wantBinds := []string{"10.0.0.1:80", "10.0.0.1:443"}
-	if strings.Join(fe.binds, ",") != strings.Join(wantBinds, ",") {
+	wantBinds := []bindAddr{{"10.0.0.1", 80, 80}, {"10.0.0.1", 443, 443}}
+	if !reflect.DeepEqual(fe.binds, wantBinds) {
 		t.Errorf("want binds %v, got %v", wantBinds, fe.binds)
 	}
 
@@ -73,7 +74,7 @@ func TestParseHAProxyConfig(t *testing.T) {
 	if ls.kind != "listen" || ls.name != "stats" {
 		t.Errorf("unexpected listen: %+v", ls)
 	}
-	if len(ls.binds) != 1 || ls.binds[0] != "127.0.0.1:9000" {
+	if len(ls.binds) != 1 || ls.binds[0] != (bindAddr{"127.0.0.1", 9000, 9000}) {
 		t.Errorf("unexpected listen binds: %v", ls.binds)
 	}
 	if len(ls.servers) != 1 || ls.servers[0].source != "10.0.0.101" {
@@ -84,25 +85,75 @@ func TestParseHAProxyConfig(t *testing.T) {
 func TestNormalizeBindAddr(t *testing.T) {
 	tests := []struct {
 		in   string
-		want string
+		want bindAddr
 		ok   bool
 	}{
-		{"10.0.0.1:80", "10.0.0.1:80", true},
-		{":443", "127.0.0.1:443", true},
-		{"*:8080", "127.0.0.1:8080", true},
-		{"[::1]:80", "[::1]:80", true},
-		{"ipv4@1.2.3.4:80", "1.2.3.4:80", true},
-		{"172.17.26.12:2414-2515", "172.17.26.12:2414", true}, // port range -> first port
-		{"/run/haproxy.sock", "", false},
-		{"unix@/run/x.sock", "", false},
-		{"10.0.0.1", "", false},     // no port
-		{"1.2.3.4:http", "", false}, // non-numeric port
+		{"10.0.0.1:80", bindAddr{"10.0.0.1", 80, 80}, true},
+		{":443", bindAddr{"127.0.0.1", 443, 443}, true},
+		{"*:8080", bindAddr{"127.0.0.1", 8080, 8080}, true},
+		{"[::1]:80", bindAddr{"::1", 80, 80}, true},
+		{"ipv4@1.2.3.4:80", bindAddr{"1.2.3.4", 80, 80}, true},
+		{"172.17.26.12:2414-2515", bindAddr{"172.17.26.12", 2414, 2515}, true}, // port range
+		{"/run/haproxy.sock", bindAddr{}, false},
+		{"unix@/run/x.sock", bindAddr{}, false},
+		{"10.0.0.1", bindAddr{}, false},        // no port
+		{"1.2.3.4:http", bindAddr{}, false},    // non-numeric port
+		{"1.2.3.4:200-100", bindAddr{}, false}, // inverted range
 	}
 	for _, tt := range tests {
 		got, ok := normalizeBindAddr(tt.in)
 		if ok != tt.ok || got != tt.want {
-			t.Errorf("normalizeBindAddr(%q) = (%q, %v), want (%q, %v)", tt.in, got, ok, tt.want, tt.ok)
+			t.Errorf("normalizeBindAddr(%q) = (%v, %v), want (%v, %v)", tt.in, got, ok, tt.want, tt.ok)
 		}
+	}
+}
+
+func TestBindRangeExpansion(t *testing.T) {
+	const cfg = `frontend fe
+    bind 1.2.3.4:100-102
+backend be
+    server s1 5.6.7.8:80
+`
+	parsed, _, err := parseHAProxyConfig(strings.NewReader(cfg))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Expansion on: one frontend target per port in the range.
+	c := NewConnectivityCollector("", time.Second, 5, true, 128, log.NewNopLogger())
+	var addrs []string
+	for _, tg := range c.targets(parsed) {
+		if tg.kind == "frontend" {
+			addrs = append(addrs, tg.address)
+		}
+	}
+	want := []string{"1.2.3.4:100", "1.2.3.4:101", "1.2.3.4:102"}
+	if strings.Join(addrs, ",") != strings.Join(want, ",") {
+		t.Errorf("expanded binds = %v, want %v", addrs, want)
+	}
+
+	// Expansion off: only the first port.
+	c2 := NewConnectivityCollector("", time.Second, 5, false, 128, log.NewNopLogger())
+	var addrs2 []string
+	for _, tg := range c2.targets(parsed) {
+		if tg.kind == "frontend" {
+			addrs2 = append(addrs2, tg.address)
+		}
+	}
+	if len(addrs2) != 1 || addrs2[0] != "1.2.3.4:100" {
+		t.Errorf("non-expanded binds = %v, want [1.2.3.4:100]", addrs2)
+	}
+
+	// Cap honored: a wide range is truncated to maxPortsPerRange.
+	c3 := NewConnectivityCollector("", time.Second, 5, true, 2, log.NewNopLogger())
+	n := 0
+	for _, tg := range c3.targets(parsed) {
+		if tg.kind == "frontend" {
+			n++
+		}
+	}
+	if n != 2 {
+		t.Errorf("capped binds = %d, want 2", n)
 	}
 }
 
@@ -170,7 +221,7 @@ func metricValue(m *dto.Metric) float64 {
 }
 
 func TestConnectivityCollector(t *testing.T) {
-	c := NewConnectivityCollector("test/haproxy_connectivity.cfg", time.Second, 5, log.NewNopLogger())
+	c := NewConnectivityCollector("test/haproxy_connectivity.cfg", time.Second, 5, true, 128, log.NewNopLogger())
 
 	// Deterministic fake probe: everything reachable except the :9999 target.
 	// Also assert the expected source is bound for the stats server.
