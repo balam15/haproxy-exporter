@@ -63,11 +63,12 @@ type bindAddr struct {
 
 // cfgProxy is a frontend, backend or listen section.
 type cfgProxy struct {
-	kind    string // "frontend", "backend" or "listen"
-	name    string
-	binds   []bindAddr // bind addresses, frontend/listen only
-	source  string     // section-level source address, "" if none
-	servers []cfgServer
+	kind     string // "frontend", "backend" or "listen"
+	name     string
+	binds    []bindAddr // bind addresses, frontend/listen only
+	source   string     // section-level source address, "" if none
+	servers  []cfgServer
+	backends []string // backends this frontend routes to (default_backend/use_backend)
 }
 
 // haproxyConfig is the subset of an haproxy.cfg we care about.
@@ -270,6 +271,14 @@ func parseHAProxyConfig(r io.Reader) (*haproxyConfig, int, error) {
 					}
 				}
 			}
+		case "default_backend", "use_backend":
+			if cur != nil && (cur.kind == "frontend" || cur.kind == "listen") && len(fields) >= 2 {
+				name := fields[1]
+				// Skip dynamic backend expressions such as `use_backend %[req.hdr(host)]`.
+				if !strings.ContainsAny(name, "%(){}[]") {
+					cur.backends = append(cur.backends, name)
+				}
+			}
 		case "server":
 			if cur != nil && (cur.kind == "backend" || cur.kind == "listen") && len(fields) >= 3 {
 				s := cfgServer{name: fields[1]}
@@ -338,6 +347,16 @@ var (
 		"Duration of the TCP connect check to a backend server.",
 		[]string{"backend", "server", "address", "source"}, nil,
 	)
+	connPathUp = prometheus.NewDesc(
+		prometheus.BuildFQName(namespace, "connectivity_path", "up"),
+		"Result of a TCP connect check along a frontend->backend path: to each server of the backend the frontend routes to (default_backend/use_backend), binding the effective source address, the frontend bind VIP when the backend sets none (1 = reachable, 0 = not).",
+		[]string{"frontend", "backend", "server", "address", "source"}, nil,
+	)
+	connPathDuration = prometheus.NewDesc(
+		prometheus.BuildFQName(namespace, "connectivity_path", "check_duration_seconds"),
+		"Duration of the TCP connect check along a frontend->backend path.",
+		[]string{"frontend", "backend", "server", "address", "source"}, nil,
+	)
 	connConfigReadSuccess = prometheus.NewDesc(
 		prometheus.BuildFQName(namespace, "connectivity", "config_read_success"),
 		"Whether the HAProxy config file was read and parsed during the last scrape (1 = success).",
@@ -394,60 +413,129 @@ func (c *ConnectivityCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- connFrontendDuration
 	ch <- connServerUp
 	ch <- connServerDuration
+	ch <- connPathUp
+	ch <- connPathDuration
 	ch <- connConfigReadSuccess
 	ch <- connConfigParseFailures
 }
 
-type checkTarget struct {
-	kind    string // "frontend" or "server"
-	proxy   string
-	name    string
-	address string
-	source  string
+// probeKey identifies a unique TCP probe (bind source + destination). Several
+// emissions can share one key so the probe runs only once per scrape.
+type probeKey struct {
+	source string
+	dest   string
 }
 
-func (c *ConnectivityCollector) targets(cfg *haproxyConfig) []checkTarget {
-	var targets []checkTarget
+// emission is one metric pair (up + duration) to export from a probe result.
+type emission struct {
+	upDesc  *prometheus.Desc
+	durDesc *prometheus.Desc
+	key     probeKey
+	labels  []string
+}
+
+// expandBind returns the dialable host:port addresses for a bind, honoring the
+// range-expansion settings.
+func (c *ConnectivityCollector) expandBind(proxyName string, b bindAddr) []string {
+	end := b.lo
+	if b.hi > b.lo && c.expandRanges {
+		end = b.hi
+		if end-b.lo+1 > c.maxPortsPerRange {
+			end = b.lo + c.maxPortsPerRange - 1
+			level.Warn(c.logger).Log("msg", "Bind port range exceeds max-ports-per-range; truncating probes",
+				"proxy", proxyName, "host", b.host, "range", fmt.Sprintf("%d-%d", b.lo, b.hi), "max", c.maxPortsPerRange)
+		}
+	}
+	addrs := make([]string, 0, end-b.lo+1)
+	for port := b.lo; port <= end; port++ {
+		addrs = append(addrs, net.JoinHostPort(b.host, strconv.Itoa(port)))
+	}
+	return addrs
+}
+
+// serverSource resolves the effective source for a backend server:
+// per-server > section > defaults.
+func serverSource(cfg *haproxyConfig, p *cfgProxy, s cfgServer) string {
+	if s.source != "" {
+		return s.source
+	}
+	if p.source != "" {
+		return p.source
+	}
+	return cfg.defaultsSource
+}
+
+// emissions builds the full, de-duplicated set of metrics to export for a
+// parsed config.
+func (c *ConnectivityCollector) emissions(cfg *haproxyConfig) []emission {
+	var ems []emission
 	seen := map[string]struct{}{}
-	add := func(t checkTarget) {
-		key := strings.Join([]string{t.kind, t.proxy, t.name, t.address, t.source}, "\x00")
-		if _, ok := seen[key]; ok {
+	add := func(e emission) {
+		k := e.upDesc.String() + "\x00" + strings.Join(e.labels, "\x00")
+		if _, ok := seen[k]; ok {
 			return
 		}
-		seen[key] = struct{}{}
-		targets = append(targets, t)
+		seen[k] = struct{}{}
+		ems = append(ems, e)
 	}
-	for _, p := range cfg.proxies {
+
+	// Index backends/listen sections by name for frontend->backend resolution.
+	byName := map[string]*cfgProxy{}
+	for i := range cfg.proxies {
+		p := &cfg.proxies[i]
+		if p.kind == "backend" || p.kind == "listen" {
+			byName[p.name] = p
+		}
+	}
+
+	for i := range cfg.proxies {
+		p := &cfg.proxies[i]
+
+		// Frontend/listen bind checks.
 		if p.kind == "frontend" || p.kind == "listen" {
 			for _, b := range p.binds {
-				end := b.lo
-				if b.hi > b.lo && c.expandRanges {
-					end = b.hi
-					if end-b.lo+1 > c.maxPortsPerRange {
-						end = b.lo + c.maxPortsPerRange - 1
-						level.Warn(c.logger).Log("msg", "Bind port range exceeds max-ports-per-range; truncating probes",
-							"proxy", p.name, "host", b.host, "range", fmt.Sprintf("%d-%d", b.lo, b.hi), "max", c.maxPortsPerRange)
-					}
-				}
-				for port := b.lo; port <= end; port++ {
-					add(checkTarget{kind: "frontend", name: p.name, address: net.JoinHostPort(b.host, strconv.Itoa(port))})
+				for _, addr := range c.expandBind(p.name, b) {
+					add(emission{connFrontendUp, connFrontendDuration, probeKey{"", addr}, []string{p.name, addr}})
 				}
 			}
 		}
+
+		// Backend/listen server checks.
 		if p.kind == "backend" || p.kind == "listen" {
 			for _, s := range p.servers {
-				src := s.source
-				if src == "" {
-					src = p.source
+				src := serverSource(cfg, p, s)
+				add(emission{connServerUp, connServerDuration, probeKey{src, s.address}, []string{p.name, s.name, s.address, src}})
+			}
+		}
+
+		// Frontend->backend path checks: from the frontend's VIP (fallback
+		// source) to every server of each backend it routes to.
+		if p.kind == "frontend" || p.kind == "listen" {
+			vip := ""
+			if len(p.binds) > 0 {
+				vip = p.binds[0].host
+			}
+			routed := p.backends
+			if p.kind == "listen" {
+				// A listen section is its own backend.
+				routed = append(append([]string{}, routed...), p.name)
+			}
+			for _, bename := range routed {
+				be, ok := byName[bename]
+				if !ok {
+					continue
 				}
-				if src == "" {
-					src = cfg.defaultsSource
+				for _, s := range be.servers {
+					src := serverSource(cfg, be, s)
+					if src == "" {
+						src = vip
+					}
+					add(emission{connPathUp, connPathDuration, probeKey{src, s.address}, []string{p.name, bename, s.name, s.address, src}})
 				}
-				add(checkTarget{kind: "server", proxy: p.name, name: s.name, address: s.address, source: src})
 			}
 		}
 	}
-	return targets
+	return ems
 }
 
 // Collect implements prometheus.Collector.
@@ -469,34 +557,54 @@ func (c *ConnectivityCollector) Collect(ch chan<- prometheus.Metric) {
 	ch <- prometheus.MustNewConstMetric(connConfigReadSuccess, prometheus.GaugeValue, 1)
 	ch <- prometheus.MustNewConstMetric(connConfigParseFailures, prometheus.GaugeValue, float64(parseFailures))
 
-	targets := c.targets(cfg)
+	ems := c.emissions(cfg)
+
+	// Collect the unique probes and run each one exactly once.
+	keySet := map[probeKey]struct{}{}
+	for _, e := range ems {
+		keySet[e.key] = struct{}{}
+	}
+	keys := make([]probeKey, 0, len(keySet))
+	for k := range keySet {
+		keys = append(keys, k)
+	}
+
+	type result struct {
+		up  float64
+		dur float64
+	}
+	results := make([]result, len(keys))
 
 	sem := make(chan struct{}, c.concurrency)
 	var wg sync.WaitGroup
-	for _, t := range targets {
+	for i, k := range keys {
 		wg.Add(1)
 		sem <- struct{}{}
-		go func(t checkTarget) {
+		go func(i int, k probeKey) {
 			defer wg.Done()
 			defer func() { <-sem }()
 
-			ok, dur, err := c.check(t.source, t.address, c.timeout)
+			ok, dur, err := c.check(k.source, k.dest, c.timeout)
 			if err != nil {
-				level.Debug(c.logger).Log("msg", "Connectivity check failed", "kind", t.kind, "proxy", t.proxy, "name", t.name, "address", t.address, "source", t.source, "err", err)
+				level.Debug(c.logger).Log("msg", "Connectivity check failed", "source", k.source, "address", k.dest, "err", err)
 			}
 			up := 0.0
 			if ok {
 				up = 1.0
 			}
-			switch t.kind {
-			case "frontend":
-				ch <- prometheus.MustNewConstMetric(connFrontendUp, prometheus.GaugeValue, up, t.name, t.address)
-				ch <- prometheus.MustNewConstMetric(connFrontendDuration, prometheus.GaugeValue, dur, t.name, t.address)
-			case "server":
-				ch <- prometheus.MustNewConstMetric(connServerUp, prometheus.GaugeValue, up, t.proxy, t.name, t.address, t.source)
-				ch <- prometheus.MustNewConstMetric(connServerDuration, prometheus.GaugeValue, dur, t.proxy, t.name, t.address, t.source)
-			}
-		}(t)
+			results[i] = result{up: up, dur: dur}
+		}(i, k)
 	}
 	wg.Wait()
+
+	resByKey := make(map[probeKey]result, len(keys))
+	for i, k := range keys {
+		resByKey[k] = results[i]
+	}
+
+	for _, e := range ems {
+		r := resByKey[e.key]
+		ch <- prometheus.MustNewConstMetric(e.upDesc, prometheus.GaugeValue, r.up, e.labels...)
+		ch <- prometheus.MustNewConstMetric(e.durDesc, prometheus.GaugeValue, r.dur, e.labels...)
+	}
 }

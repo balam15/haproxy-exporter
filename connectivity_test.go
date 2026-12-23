@@ -119,41 +119,63 @@ backend be
 		t.Fatal(err)
 	}
 
+	frontendAddrs := func(c *ConnectivityCollector) []string {
+		var addrs []string
+		for _, e := range c.emissions(parsed) {
+			if e.upDesc == connFrontendUp {
+				addrs = append(addrs, e.labels[1]) // labels: [frontend, address]
+			}
+		}
+		return addrs
+	}
+
 	// Expansion on: one frontend target per port in the range.
 	c := NewConnectivityCollector("", time.Second, 5, true, 128, log.NewNopLogger())
-	var addrs []string
-	for _, tg := range c.targets(parsed) {
-		if tg.kind == "frontend" {
-			addrs = append(addrs, tg.address)
-		}
-	}
 	want := []string{"1.2.3.4:100", "1.2.3.4:101", "1.2.3.4:102"}
-	if strings.Join(addrs, ",") != strings.Join(want, ",") {
-		t.Errorf("expanded binds = %v, want %v", addrs, want)
+	if got := frontendAddrs(c); strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("expanded binds = %v, want %v", got, want)
 	}
 
 	// Expansion off: only the first port.
 	c2 := NewConnectivityCollector("", time.Second, 5, false, 128, log.NewNopLogger())
-	var addrs2 []string
-	for _, tg := range c2.targets(parsed) {
-		if tg.kind == "frontend" {
-			addrs2 = append(addrs2, tg.address)
-		}
-	}
-	if len(addrs2) != 1 || addrs2[0] != "1.2.3.4:100" {
-		t.Errorf("non-expanded binds = %v, want [1.2.3.4:100]", addrs2)
+	if got := frontendAddrs(c2); len(got) != 1 || got[0] != "1.2.3.4:100" {
+		t.Errorf("non-expanded binds = %v, want [1.2.3.4:100]", got)
 	}
 
 	// Cap honored: a wide range is truncated to maxPortsPerRange.
 	c3 := NewConnectivityCollector("", time.Second, 5, true, 2, log.NewNopLogger())
-	n := 0
-	for _, tg := range c3.targets(parsed) {
-		if tg.kind == "frontend" {
-			n++
+	if got := frontendAddrs(c3); len(got) != 2 {
+		t.Errorf("capped binds = %d, want 2", len(got))
+	}
+}
+
+func TestFrontendBackendPath(t *testing.T) {
+	const cfg = `frontend fe_app
+    bind 172.17.26.7:443
+    default_backend be_app
+backend be_app
+    server app1 172.18.22.62:443 source 172.17.26.7
+    server app2 172.18.22.63:443
+`
+	parsed, _, err := parseHAProxyConfig(strings.NewReader(cfg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := NewConnectivityCollector("", time.Second, 5, true, 128, log.NewNopLogger())
+
+	type pe struct{ frontend, backend, server, address, source string }
+	var paths []pe
+	for _, e := range c.emissions(parsed) {
+		if e.upDesc == connPathUp {
+			paths = append(paths, pe{e.labels[0], e.labels[1], e.labels[2], e.labels[3], e.labels[4]})
 		}
 	}
-	if n != 2 {
-		t.Errorf("capped binds = %d, want 2", n)
+	want := []pe{
+		{"fe_app", "be_app", "app1", "172.18.22.62:443", "172.17.26.7"}, // explicit server source
+		{"fe_app", "be_app", "app2", "172.18.22.63:443", "172.17.26.7"}, // falls back to frontend VIP
+	}
+	if !reflect.DeepEqual(paths, want) {
+		t.Errorf("path emissions = %+v, want %+v", paths, want)
 	}
 }
 
@@ -249,6 +271,11 @@ func TestConnectivityCollector(t *testing.T) {
 		"haproxy_connectivity_server_up{address=192.168.1.11:80,backend=be_web,server=web2,source=10.0.0.100}":  1,
 		"haproxy_connectivity_server_up{address=192.168.1.12:9999,backend=be_web,server=bad,source=10.0.0.100}": 0,
 		"haproxy_connectivity_server_up{address=192.168.1.20:8080,backend=stats,server=s1,source=10.0.0.101}":   1,
+
+		"haproxy_connectivity_path_up{address=192.168.1.10:80,backend=be_web,frontend=fe_web,server=web1,source=10.0.0.100}":  1,
+		"haproxy_connectivity_path_up{address=192.168.1.11:80,backend=be_web,frontend=fe_web,server=web2,source=10.0.0.100}":  1,
+		"haproxy_connectivity_path_up{address=192.168.1.12:9999,backend=be_web,frontend=fe_web,server=bad,source=10.0.0.100}": 0,
+		"haproxy_connectivity_path_up{address=192.168.1.20:8080,backend=stats,frontend=stats,server=s1,source=10.0.0.101}":    1,
 	}
 
 	if len(got) != len(want) {

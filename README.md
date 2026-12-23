@@ -112,8 +112,14 @@ haproxy_exporter --haproxy.config-file=/etc/haproxy/haproxy.cfg
 
 On every scrape it probes:
 
-* every `bind` address of each `frontend`/`listen` section, and
-* every `server` destination of each `backend`/`listen` section.
+* every `bind` address of each `frontend`/`listen` section,
+* every `server` destination of each `backend`/`listen` section, and
+* every `frontend` -> `backend` path: for each frontend it follows
+  `default_backend`/`use_backend` to the backend it routes to and probes that
+  backend's servers, so you can see end-to-end reachability per routed path.
+
+Probes that target the same source+destination are executed only once per
+scrape and shared across these metrics.
 
 When a `source` address is configured (on the `server` line, the section, or in
 `defaults`), the probe binds its local socket to that address — this is the
@@ -146,6 +152,8 @@ Exported metrics:
 | `haproxy_connectivity_frontend_check_duration_seconds` | `frontend`, `address` | Duration of the probe. |
 | `haproxy_connectivity_server_up` | `backend`, `server`, `address`, `source` | 1 if the backend server accepted a TCP connection (bound to `source` when set). |
 | `haproxy_connectivity_server_check_duration_seconds` | `backend`, `server`, `address`, `source` | Duration of the probe. |
+| `haproxy_connectivity_path_up` | `frontend`, `backend`, `server`, `address`, `source` | 1 if the server of the backend the frontend routes to accepted a TCP connection. Source is the backend/server `source`, falling back to the frontend bind VIP. |
+| `haproxy_connectivity_path_check_duration_seconds` | `frontend`, `backend`, `server`, `address`, `source` | Duration of the probe. |
 | `haproxy_connectivity_config_read_success` | — | 1 if the config file was read and parsed on the last scrape. |
 | `haproxy_connectivity_config_parse_failures` | — | Number of config lines that looked like a target but could not be parsed. |
 
