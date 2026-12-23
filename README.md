@@ -96,6 +96,51 @@ The scrape URL uses the 'unix:' scheme:
 haproxy_exporter --haproxy.scrape-uri=unix:/run/haproxy/admin.sock
 ```
 
+### Connectivity checks from haproxy.cfg (telnet -b)
+
+The exporter can additionally read your `haproxy.cfg` and run safe TCP
+connectivity probes against the targets it finds — the equivalent of
+`telnet -b <source> <destination>`, but without ever sending any payload and
+without requiring a `telnet` binary. It opens a TCP connection and immediately
+closes it, so the checked service is not disturbed.
+
+Enable it by pointing the exporter at your config file:
+
+```bash
+haproxy_exporter --haproxy.config-file=/etc/haproxy/haproxy.cfg
+```
+
+On every scrape it probes:
+
+* every `bind` address of each `frontend`/`listen` section, and
+* every `server` destination of each `backend`/`listen` section.
+
+When a `source` address is configured (on the `server` line, the section, or in
+`defaults`), the probe binds its local socket to that address — this is the
+`-b` part of `telnet -b <vip> <destination>`. Note that binding to a source VIP
+only succeeds on a host where that address is locally assigned; on a standby
+node the probe will report the target as down, so interpret the result per
+node.
+
+Related flags:
+
+* `--haproxy.tcp-check-timeout` (default `3s`): per-target probe timeout.
+* `--haproxy.tcp-check-concurrency` (default `20`): max concurrent probes.
+
+Exported metrics:
+
+| Metric | Labels | Description |
+| --- | --- | --- |
+| `haproxy_connectivity_frontend_up` | `frontend`, `address` | 1 if the frontend bind address accepted a TCP connection. |
+| `haproxy_connectivity_frontend_check_duration_seconds` | `frontend`, `address` | Duration of the probe. |
+| `haproxy_connectivity_server_up` | `backend`, `server`, `address`, `source` | 1 if the backend server accepted a TCP connection (bound to `source` when set). |
+| `haproxy_connectivity_server_check_duration_seconds` | `backend`, `server`, `address`, `source` | Duration of the probe. |
+| `haproxy_connectivity_config_read_success` | — | 1 if the config file was read and parsed on the last scrape. |
+| `haproxy_connectivity_config_parse_failures` | — | Number of config lines that looked like a target but could not be parsed. |
+
+A wildcard or portless bind (`*:80`, `:80`) is probed against `127.0.0.1`.
+Unix-socket binds/servers are skipped.
+
 ### Docker
 
 [![Docker Repository on Quay](https://quay.io/repository/prometheus/haproxy-exporter/status)][quay]

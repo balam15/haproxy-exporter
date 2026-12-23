@@ -584,6 +584,9 @@ func main() {
 		haProxyTimeout             = kingpin.Flag("haproxy.timeout", "Timeout for trying to get stats from HAProxy.").Default("5s").Duration()
 		haProxyPidFile             = kingpin.Flag("haproxy.pid-file", pidFileHelpText).Default("").String()
 		httpProxyFromEnv           = kingpin.Flag("http.proxy-from-env", "Flag that enables using HTTP proxy settings from environment variables ($http_proxy, $https_proxy, $no_proxy)").Default("false").Bool()
+		haProxyConfigFile          = kingpin.Flag("haproxy.config-file", "Path to the haproxy.cfg file. When set, the exporter also runs safe TCP connect checks (the 'telnet -b' equivalent) against frontend bind addresses and backend servers found in the config, binding to the configured 'source' address where present.").Default("").String()
+		tcpCheckTimeout            = kingpin.Flag("haproxy.tcp-check-timeout", "Per-target timeout for the TCP connectivity checks enabled by --haproxy.config-file.").Default("3s").Duration()
+		tcpCheckConcurrency        = kingpin.Flag("haproxy.tcp-check-concurrency", "Maximum number of concurrent TCP connectivity checks.").Default("20").Int()
 	)
 
 	promlogConfig := &promlog.Config{}
@@ -609,6 +612,12 @@ func main() {
 	}
 	prometheus.MustRegister(exporter)
 	prometheus.MustRegister(version.NewCollector("haproxy_exporter"))
+
+	if *haProxyConfigFile != "" {
+		connectivityCollector := NewConnectivityCollector(*haProxyConfigFile, *tcpCheckTimeout, *tcpCheckConcurrency, logger)
+		prometheus.MustRegister(connectivityCollector)
+		level.Info(logger).Log("msg", "Enabled HAProxy config connectivity checks", "config_file", *haProxyConfigFile)
+	}
 
 	if *haProxyPidFile != "" {
 		procExporter := collectors.NewProcessCollector(collectors.ProcessCollectorOpts{
