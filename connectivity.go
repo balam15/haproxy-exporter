@@ -20,6 +20,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -114,9 +115,26 @@ func stripAddrPrefix(a string) (string, bool) {
 	return a, true
 }
 
+// firstPort validates a port spec and returns a single numeric port. A port
+// range (e.g. "2414-2515", as HAProxy allows on a bind line) is represented by
+// its first port, so a ranged listener yields one probe rather than hundreds.
+func firstPort(p string) (string, bool) {
+	if i := strings.IndexByte(p, '-'); i >= 0 {
+		p = p[:i]
+	}
+	if p == "" {
+		return "", false
+	}
+	if _, err := strconv.Atoi(p); err != nil {
+		return "", false
+	}
+	return p, true
+}
+
 // normalizeBindAddr turns a single bind address spec into a dialable host:port.
 // A missing or wildcard host ("", "*", "::") falls back to 127.0.0.1, so the
-// check verifies local reachability of the listener.
+// check verifies local reachability of the listener. A port range is probed on
+// its first port.
 func normalizeBindAddr(a string) (string, bool) {
 	a, ok := stripAddrPrefix(a)
 	if !ok {
@@ -124,6 +142,10 @@ func normalizeBindAddr(a string) (string, bool) {
 	}
 	host, port, err := net.SplitHostPort(a)
 	if err != nil {
+		return "", false
+	}
+	port, ok = firstPort(port)
+	if !ok {
 		return "", false
 	}
 	if host == "" || host == "*" || host == "::" {
@@ -134,19 +156,26 @@ func normalizeBindAddr(a string) (string, bool) {
 
 // normalizeServerAddr turns a `server` address plus the rest of its line into a
 // dialable host:port. When the address carries no port, a `port <n>` parameter
-// on the same line is used if present.
+// on the same line is used if present (HAProxy's `check port <n>` form lands
+// here as the `port` token followed by its value).
 func normalizeServerAddr(addr string, params []string) (string, bool) {
 	addr, ok := stripAddrPrefix(addr)
 	if !ok {
 		return "", false
 	}
 	if host, port, err := net.SplitHostPort(addr); err == nil {
-		return net.JoinHostPort(host, port), true
+		if port, ok = firstPort(port); ok {
+			return net.JoinHostPort(host, port), true
+		}
+		return "", false
 	}
 	// No port on the address: look for an explicit `port` parameter.
 	for i := 0; i+1 < len(params); i++ {
 		if params[i] == "port" {
-			return net.JoinHostPort(addr, params[i+1]), true
+			if port, ok := firstPort(params[i+1]); ok {
+				return net.JoinHostPort(addr, port), true
+			}
+			return "", false
 		}
 	}
 	return "", false

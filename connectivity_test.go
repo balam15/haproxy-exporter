@@ -92,9 +92,11 @@ func TestNormalizeBindAddr(t *testing.T) {
 		{"*:8080", "127.0.0.1:8080", true},
 		{"[::1]:80", "[::1]:80", true},
 		{"ipv4@1.2.3.4:80", "1.2.3.4:80", true},
+		{"172.17.26.12:2414-2515", "172.17.26.12:2414", true}, // port range -> first port
 		{"/run/haproxy.sock", "", false},
 		{"unix@/run/x.sock", "", false},
-		{"10.0.0.1", "", false}, // no port
+		{"10.0.0.1", "", false},     // no port
+		{"1.2.3.4:http", "", false}, // non-numeric port
 	}
 	for _, tt := range tests {
 		got, ok := normalizeBindAddr(tt.in)
